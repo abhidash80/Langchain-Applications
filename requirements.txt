@@ -1,0 +1,10 @@
+langchain
+python-dotenv
+langchain-openai
+ipykernel
+langchain_openai
+langchain_community
+beautifulsoup4
+faiss-gpu
+langchain_classic
+langchain_core
