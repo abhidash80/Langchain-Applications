@@ -1,0 +1,17 @@
+langchain
+ipykernel
+python-dotenv
+langchain_community
+langchain-community
+pypdf
+arxiv==1.4.8
+pymupdf
+beautifulsoup4
+wikipedia
+langchain-text-splitters
+langchain-openai
+chromadb
+sentence-transformers
+langchain_huggingface
+faiss-cpu
+langchain_chroma
