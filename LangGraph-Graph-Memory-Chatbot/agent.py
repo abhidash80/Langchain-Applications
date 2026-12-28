@@ -3,7 +3,10 @@
     START -> recall -> supervisor -> librarian  -> supervisor
                                   -> researcher -> supervisor
                                   -> planner    -> supervisor
-                                  -> writer -> curator -> END
+                                  -> coach (ReAct agent, see coach.py) -> END
+                                  -> writer -> curator -> save_memory -> END
+
+Before research and before saving memory the graph can pause for the user (see hitl.py).
 
 All actors share one State. The checkpointer saves it after every step under a
 thread id, so each chat resumes where it stopped, even after a restart.
@@ -26,7 +29,9 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypedDict
 
+from coach import build_react_agent, describe_steps, study_tools
 from config import PREFERRED_MODELS, Settings
+from hitl import approve_research, save_memory
 from memory import GraphMemory
 from rag import Library
 
@@ -45,9 +50,14 @@ class State(TypedDict):
     learned: list[dict[str, Any]]
     memory_error: str
     route_error: str
+    proposed: list[dict[str, Any]]  # facts awaiting the user's approval
+    review_research: bool
+    review_memory: bool
 
 
-def turn_input(user_id: str, question: str) -> dict[str, Any]:
+def turn_input(
+    user_id: str, question: str, review_research: bool = False, review_memory: bool = False
+) -> dict[str, Any]:
     return {
         "messages": [HumanMessage(question)],
         "user_id": user_id,
@@ -58,6 +68,9 @@ def turn_input(user_id: str, question: str) -> dict[str, Any]:
         "learned": [],
         "memory_error": "",
         "route_error": "",
+        "proposed": [],
+        "review_research": review_research,
+        "review_memory": review_memory,
     }
 
 
@@ -75,6 +88,7 @@ class Facts(BaseModel):
 
 
 SPECIALISTS = {
+    "coach": "runs study sessions and replies to the user itself. Choose it when the user wants to be\n  quizzed or tested, asks about study progress, or is answering a question the coach asked.",
     "librarian": "searches the user's own document library. Prefer it when a listed document covers\n  the question, and make its task a standalone\n  search query (resolve words like \"it\" from the conversation). Documents: {documents}",
     "researcher": "looks things up on the web, Wikipedia and ArXiv. Use for current events, versions, prices,\n  research papers, factual background or anything uncertain.",
     "planner": "reasons through multi-step work such as plans, comparisons, designs or debugging.",
@@ -226,7 +240,7 @@ def build_graph(
             middleware=[ModelFallbackMiddleware(*spares)],
         )
     documents = "; ".join(d["title"][:80] for d in library.documents())
-    enabled = {"librarian": bool(documents), "researcher": bool(research_agent), "planner": True}
+    enabled = {"coach": bool(documents), "librarian": bool(documents), "researcher": bool(research_agent), "planner": True}
     team = [name for name in SPECIALISTS if enabled[name]]
 
     def recent(state: State) -> list[AnyMessage]:
@@ -237,7 +251,7 @@ def build_graph(
 
     def transcript(state: State) -> str:
         return "\n".join(
-            f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {m.text}"
+            f"{'User' if isinstance(m, HumanMessage) else m.additional_kwargs.get('actor', 'Assistant')}: {m.text}"
             for m in recent(state)[:-1]
         ) or "none"
 
@@ -250,7 +264,8 @@ def build_graph(
     def supervisor(state: State) -> dict[str, Any]:
         # Each specialist acts at most once per turn, so the loop always ends.
         done = {t["actor"] for t in state["trace"]}
-        available = [name for name in team if name not in done]
+        # The coach ends the turn, so it can only be chosen before anyone else has worked.
+        available = [name for name in team if name not in done and not (name == "coach" and done)]
         if not available:
             return {"next_actor": "writer", "task": ""}
         route = create_model(
@@ -311,6 +326,23 @@ def build_graph(
             notes = f"Planning failed: {error}"
         return report(state, "planner", notes)
 
+    def coach(state: State) -> dict[str, Any]:
+        tools = study_tools(memory, library, state["user_id"])
+        first, *others = [candidate.bind_tools(tools) for candidate in (llm, *spares)]
+        agent = build_react_agent(first.with_fallbacks(others), tools)
+        try:
+            steps = agent.invoke({"messages": recent(state)}, {"recursion_limit": 16})["messages"]
+            steps = steps[len(recent(state)):]
+            answer, used = tidy_citations(steps[-1].text), steps[-1].response_metadata.get("model_name")
+            log = describe_steps(steps)
+        except Exception as error:
+            answer, used, log = "I couldn't run the study session. Please try again.", None, str(error)
+        trace = report(state, "coach", log)["trace"]
+        reply = AIMessage(
+            answer, additional_kwargs={"actor": "coach", "model": used or model, "trace": trace}
+        )
+        return {"messages": [reply], "trace": trace}
+
     def writer(state: State) -> dict[str, Any]:
         prompt = WRITER_PROMPT.format(
             facts=format_facts(state["facts"]),
@@ -343,27 +375,40 @@ def build_graph(
                 ]
             )
             known = {fact_key(f) for f in state["facts"]}
-            learned = [f.model_dump() for f in result.facts if fact_key(f.model_dump()) not in known]
-            memory.remember(state["user_id"], learned)
+            proposed = [f.model_dump() for f in result.facts if fact_key(f.model_dump()) not in known]
         except Exception as error:
             return {"memory_error": str(error)}
-        return {"learned": learned}
+        return {"proposed": proposed}
 
     builder = StateGraph(State)
     for node in (recall, supervisor, planner, writer, curator):
         builder.add_node(node.__name__, node)
+    if "coach" in team:
+        builder.add_node("coach", coach)
+        builder.add_edge("coach", END)
     if "librarian" in team:
         builder.add_node("librarian", librarian)
     if research_agent:
+        builder.add_node("approve_research", approve_research)
         builder.add_node("researcher", researcher)
+        builder.add_conditional_edges(
+            "approve_research",
+            lambda state: state["next_actor"],
+            ["researcher", "supervisor"],
+        )
 
     builder.add_edge(START, "recall")
     builder.add_edge("recall", "supervisor")
-    builder.add_conditional_edges(
-        "supervisor", lambda state: state["next_actor"], [*team, "writer"]
-    )
+    # The supervisor's choice of researcher goes through the approval gate first.
+    routes = {name: name for name in (*team, "writer")}
+    if research_agent:
+        routes["researcher"] = "approve_research"
+    builder.add_conditional_edges("supervisor", lambda state: state["next_actor"], routes)
     for name in team:
-        builder.add_edge(name, "supervisor")
+        if name != "coach":
+            builder.add_edge(name, "supervisor")
     builder.add_edge("writer", "curator")
-    builder.add_edge("curator", END)
+    builder.add_node("save_memory", lambda state: save_memory(state, memory))
+    builder.add_edge("curator", "save_memory")
+    builder.add_edge("save_memory", END)
     return builder.compile(checkpointer=checkpointer)

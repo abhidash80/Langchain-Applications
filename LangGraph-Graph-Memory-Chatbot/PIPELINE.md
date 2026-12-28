@@ -60,6 +60,52 @@ flowchart LR
     UT["Unit tests<br/><i>tests/test_rag.py</i>"] --- APP
 ```
 
+## 4. Study coach (ReAct agent)
+
+The supervisor hands study requests to the coach, which loops until it can answer, then replies
+to the user directly.
+
+```mermaid
+flowchart TD
+    V{"Supervisor<br/><i>agent.supervisor</i>"} -->|quiz, answer or progress| R
+    subgraph COACH["Study coach, coach.build_react_agent"]
+        direction TB
+        R["Reason<br/>model picks the next action<br/><i>reason node</i>"] -->|tool call| A["Act<br/>runs the tool<br/><i>ToolNode</i>"]
+        A -->|observation| R
+    end
+    R -->|no more tool calls| OUT(["Reply to the user"])
+    A --> T1["list_topics<br/><i>rag.Library</i>"]
+    A --> T2["search_library<br/><i>rag.Library</i>"]
+    A --> T3["get_progress<br/><i>memory.GraphMemory</i>"]
+    A --> T4["record_answer<br/>once per turn<br/><i>memory.GraphMemory</i>"]
+    T3 --- DB[("Neo4j<br/>StudyTopic")]
+    T4 --- DB
+```
+
+## 5. Human-in-the-loop
+
+The graph pauses at two gates. The paused state is saved by the checkpointer, so you can answer
+later, even after a restart.
+
+```mermaid
+flowchart TD
+    V{"Supervisor<br/><i>agent.supervisor</i>"} -->|wants research| G1
+    G1[/"Gate 1: approve research<br/>interrupt<br/><i>hitl.approve_research</i>"/]
+    G1 -->|approve, task may be edited| X["Researcher<br/><i>agent.researcher</i>"]
+    G1 -->|skip| V
+    X --> V
+    V --> W["Writer<br/><i>agent.writer</i>"]
+    W --> C["Curator proposes facts<br/><i>agent.curator</i>"]
+    C --> G2[/"Gate 2: choose facts to save<br/>interrupt<br/><i>hitl.save_memory</i>"/]
+    G2 --> E([End])
+
+    G1 <-.pause and resume.-> H(("You<br/><i>app.py</i>"))
+    G2 <-.pause and resume.-> H
+    G1 -.state.- CP[("Checkpointer<br/>Neo4j")]
+    G2 -.state.- CP
+    G2 --> KG[("Knowledge graph<br/><i>memory.py</i>")]
+```
+
 ## Design choices
 
 | Choice | Why |

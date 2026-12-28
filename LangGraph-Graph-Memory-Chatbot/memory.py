@@ -19,6 +19,8 @@ from neo4j import GraphDatabase, TrustCustomCAs
 CONSTRAINTS = [
     "CREATE CONSTRAINT chat_user_id IF NOT EXISTS FOR (u:ChatUser) REQUIRE u.id IS UNIQUE",
     "CREATE CONSTRAINT chat_id IF NOT EXISTS FOR (c:Chat) REQUIRE c.id IS UNIQUE",
+    "CREATE CONSTRAINT study_topic_key IF NOT EXISTS "
+    "FOR (t:StudyTopic) REQUIRE (t.user_id, t.key) IS UNIQUE",
     "CREATE CONSTRAINT chat_entity_key IF NOT EXISTS "
     "FOR (e:ChatEntity) REQUIRE (e.user_id, e.key) IS UNIQUE",
 ]
@@ -78,6 +80,35 @@ class GraphMemory:
             limit=limit,
         )
 
+    # Study progress
+
+    def record_answer(self, user_id: str, topic: str, correct: bool) -> None:
+        topic = " ".join(topic.split())[:80]
+        self._run(
+            """
+            MERGE (u:ChatUser {id: $user_id})
+            MERGE (t:StudyTopic {user_id: $user_id, key: $key})
+              ON CREATE SET t.name = $topic, t.attempts = 0, t.correct = 0
+            MERGE (u)-[:STUDIES]->(t)
+            SET t.attempts = t.attempts + 1, t.correct = t.correct + $point,
+                t.updated_at = datetime()
+            """,
+            user_id=user_id,
+            key=topic.lower(),
+            topic=topic,
+            point=1 if correct else 0,
+        )
+
+    def study_progress(self, user_id: str) -> list[dict[str, Any]]:
+        return self._run(
+            """
+            MATCH (t:StudyTopic {user_id: $user_id})
+            RETURN t.name AS topic, t.correct AS correct, t.attempts AS attempts
+            ORDER BY toFloat(t.correct) / t.attempts, t.updated_at
+            """,
+            user_id=user_id,
+        )
+
     # Knowledge graph
 
     def remember(self, user_id: str, facts: list[dict[str, Any]]) -> None:
@@ -134,6 +165,7 @@ class GraphMemory:
     def forget_user(self, user_id: str) -> None:
         """Delete this user's chat list and knowledge graph."""
         self._run("MATCH (e:ChatEntity {user_id: $user_id}) DETACH DELETE e", user_id=user_id)
+        self._run("MATCH (t:StudyTopic {user_id: $user_id}) DETACH DELETE t", user_id=user_id)
         self._run(
             """
             MATCH (u:ChatUser {id: $user_id})

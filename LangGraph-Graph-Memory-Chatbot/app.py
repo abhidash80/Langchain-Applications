@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 from groq import Groq
 from langchain_core.messages import AIMessageChunk, HumanMessage
+from langgraph.types import Command
 from langgraph.checkpoint.neo4j import Neo4jSaver
 
 from agent import build_graph, turn_input
@@ -65,7 +66,7 @@ def new_chat() -> None:
 
 def show_step(step: dict[str, str]) -> None:
     with st.status(f"{step['actor'].title()}: {step['task']}", state="complete", type="compact"):
-        if step["actor"] == "librarian":
+        if step["actor"] in ("librarian", "coach"):
             st.text(step["result"])  # raw page text, so it is not rendered as Markdown
         else:
             st.markdown(step["result"])
@@ -125,7 +126,7 @@ def show_library(library: Library) -> None:
             )
 
 
-def run_turn(graph, state: dict[str, Any], config: dict[str, Any], steps, outcome: dict[str, Any]):
+def run_turn(graph, state: dict[str, Any] | Command, config: dict[str, Any], steps, outcome: dict[str, Any]):
     """Yield the writer's text as it streams; show the other actors as they finish."""
     for mode, data in graph.stream(state, config, stream_mode=["messages", "updates"]):
         if mode == "messages":
@@ -135,10 +136,14 @@ def run_turn(graph, state: dict[str, Any], config: dict[str, Any], steps, outcom
                     yield chunk.text
             continue
         for node, update in data.items():
+            if node == "coach":
+                with steps:
+                    show_step(update["trace"][-1])
+                yield update["messages"][0].text
             if node in ("librarian", "researcher", "planner"):
                 with steps:
                     show_step(update["trace"][-1])
-            elif node in ("supervisor", "curator"):
+            elif node in ("supervisor", "curator", "save_memory"):
                 outcome.update(update or {})
 
 
@@ -192,6 +197,9 @@ with st.sidebar:
         value=True,
         help="Lets the researcher use Wikipedia, ArXiv and, with a Tavily key, web search.",
     )
+    st.caption("Ask me before")
+    review_research = st.toggle("Researching", value=True)
+    review_memory = st.toggle("Saving memory", value=True)
     with st.popover("Forget me", icon=":material/delete:"):
         st.write(f"Permanently deletes all chats and memory for profile **{user_id}**.")
         if st.button("Delete permanently", type="primary"):
@@ -212,12 +220,19 @@ if view == "Library":
 
 if view == "Memory graph":
     show_memory_graph(memory.facts(user_id, limit=100))
+    if progress := memory.study_progress(user_id):
+        st.subheader("Study progress")
+        st.dataframe(progress, hide_index=True, alt="Correct answers and attempts per study topic")
     st.stop()
 
 chat_id = st.session_state.chat_id
 config = thread_config(user_id, chat_id)
 graph = build_graph(settings, memory, checkpointer, library, model, temperature, research)
 snapshot = graph.get_state(config)
+if snapshot.interrupts and snapshot.interrupts[0].value["kind"] == "research" and not research:
+    # A paused research step needs its nodes, even if tools were switched off since.
+    graph = build_graph(settings, memory, checkpointer, library, model, temperature, True)
+    snapshot = graph.get_state(config)
 history = snapshot.values.get("messages", [])
 
 if view == "Agents and state":
@@ -248,17 +263,13 @@ for message in history:
 if notice := st.session_state.pop("notice", None):
     st.caption(notice)
 
-if question := st.chat_input("Message the chatbot", submit_mode="disable"):
-    with st.chat_message("user"):
-        st.markdown(question)
-
+def run_and_refresh(payload: dict[str, Any] | Command) -> None:
+    """Run the graph until it finishes or pauses, then redraw the page."""
     outcome: dict[str, Any] = {}
     with st.chat_message("assistant"):
         steps = st.container()
         try:
-            memory.touch_chat(user_id, chat_id, question)
-            state = turn_input(user_id, question)
-            st.write_stream(run_turn(graph, state, config, steps, outcome))
+            st.write_stream(run_turn(graph, payload, config, steps, outcome))
         except Exception as error:
             st.error("The reply failed. Try again or pick another model.", icon=":material/error:")
             st.caption(str(error))
@@ -274,3 +285,52 @@ if question := st.chat_input("Message the chatbot", submit_mode="disable"):
         )
         st.session_state.notice = f":material/bookmark_added: Remembered: {learned}"
     st.rerun()
+
+
+def ask_for_approval(pause) -> None:
+    """Show the question the paused graph is asking, and resume it with the answer."""
+    request = pause.value
+    answer = None
+    with st.form(f"approval_{pause.id}"):
+        if request["kind"] == "research":
+            st.markdown("**Approve this research?** The search text goes to outside services.")
+            task = st.text_area("Task for the researcher", value=request["task"])
+            with st.container(horizontal=True):
+                if st.form_submit_button("Approve", type="primary", icon=":material/check:"):
+                    answer = {"approve": True, "task": task}
+                if st.form_submit_button("Skip research", icon=":material/close:"):
+                    answer = {"approve": False}
+        else:
+            st.markdown("**Save these to memory?** Untick anything you don't want kept.")
+            keep = [
+                position
+                for position, fact in enumerate(request["facts"])
+                if st.checkbox(
+                    f"{fact['subject']} {fact['relation']} {fact['object']}",
+                    value=True,
+                    key=f"fact_{pause.id}_{position}",
+                )
+            ]
+            with st.container(horizontal=True):
+                if st.form_submit_button("Save selected", type="primary", icon=":material/check:"):
+                    answer = {"keep": keep}
+                if st.form_submit_button("Save nothing", icon=":material/close:"):
+                    answer = {"keep": []}
+    if answer is not None:
+        run_and_refresh(Command(resume=answer))
+
+
+paused = snapshot.interrupts
+if paused:
+    ask_for_approval(paused[0])
+
+# A new message would abandon the paused run, so the input waits for your decision.
+if question := st.chat_input(
+    "Answer the question above to continue" if paused else "Message the chatbot",
+    submit_mode="disable",
+    disabled=bool(paused),
+):
+    with st.chat_message("user"):
+        st.markdown(question)
+    memory.touch_chat(user_id, chat_id, question)
+    run_and_refresh(turn_input(user_id, question, review_research, review_memory))
