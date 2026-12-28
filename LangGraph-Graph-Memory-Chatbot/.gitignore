@@ -1,0 +1,16 @@
+# Secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.log
+
+# Personal notes, kept locally
+LEARNING_GUIDE.md
+test.md
