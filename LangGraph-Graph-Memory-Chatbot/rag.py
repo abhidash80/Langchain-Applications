@@ -20,6 +20,7 @@ import requests
 from bs4 import BeautifulSoup
 from fastembed import TextEmbedding
 from fastembed.rerank.cross_encoder import TextCrossEncoder
+from langsmith import traceable
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from neo4j import Driver
 from requests.adapters import HTTPAdapter
@@ -225,6 +226,11 @@ class Library:
             k=CANDIDATES,
         )
 
+    @traceable(
+        run_type="retriever",
+        name="library_search",
+        process_inputs=lambda inputs: {"query": inputs["query"]},
+    )
     def search(self, query: str, k: int = RESULTS) -> list[dict[str, Any]]:
         """Return the chunks most relevant to the query, best first. May be empty."""
         started = time.perf_counter()

@@ -127,6 +127,46 @@ It uses LangGraph's `interrupt()`. The paused run is saved by the checkpointer, 
 after a restart. The chat input is disabled until you do. The code is in `hitl.py`; the diagram is
 in [PIPELINE.md](PIPELINE.md). The study coach is not gated.
 
+## Debugging, monitoring and observability
+
+Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY` and `LANGSMITH_PROJECT` in `.env`. Chat content
+is then sent to LangSmith.
+
+| Need | Where |
+|---|---|
+| See every step, prompt and tool call of a turn | LangSmith → your project → a `chat_turn` run |
+| Follow one conversation | LangSmith → **Threads** (grouped by `thread_id`) |
+| Latency, errors, tokens and ratings | **Monitoring** view in the app, or LangSmith's monitoring dashboards |
+| Rate an answer | 👍 / 👎 under the reply (saved as `user_score`) |
+| See what ran in a chat | **Agents and state** → checkpoint history |
+| Step through and replay the graph | LangGraph Studio |
+
+```powershell
+& $py trace_tests.py     # one traced scenario per feature, about 25 model requests
+```
+
+For Studio, install the development requirements and run this from the folder:
+
+```powershell
+& $py -m pip install -r requirements-dev.txt
+& "..\Search Engine with Langchain Tools and Agents\.venv\Scripts\langgraph.exe" dev
+```
+
+It prints a Studio address. Keep that terminal open while you use it.
+
+## Feature checklist
+
+- [x] Stateful multi-actor graph with a supervisor
+- [x] Long-term memory as a knowledge graph
+- [x] Saved state per chat (checkpointing)
+- [x] Research tools: Wikipedia, ArXiv, web search
+- [x] RAG over your own library, with retrieval checks
+- [x] ReAct study coach
+- [x] Human-in-the-loop approval before research and memory
+- [x] Streaming replies
+- [x] LangSmith tracing, feedback, monitoring and Studio
+- [ ] Sign-in, deployment and alerting (not built)
+
 ## State and memory
 
 - **Short-term (state):** a LangGraph checkpointer saves the shared state after every step, one
@@ -140,6 +180,8 @@ The checkpointer, `langgraph-checkpoint-neo4j`, is an early (0.0.1) release, so 
 | File | Contents |
 |---|---|
 | `agent.py` | State, actors, edges and prompts |
+| `observability.py` | Run labels, feedback and monitoring summaries |
+| `trace_tests.py`, `studio.py` | Traced scenarios and the Studio entry point |
 | `hitl.py` | The two approval gates |
 | `coach.py` | The ReAct study coach and its tools |
 | `rag.py` | Ingestion, hybrid search and reranking |

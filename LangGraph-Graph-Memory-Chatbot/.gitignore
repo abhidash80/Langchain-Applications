@@ -10,6 +10,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 *.log
+.langgraph_api/
 
 # Personal notes, kept locally
 LEARNING_GUIDE.md

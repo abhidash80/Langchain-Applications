@@ -106,6 +106,24 @@ flowchart TD
     G2 --> KG[("Knowledge graph<br/><i>memory.py</i>")]
 ```
 
+## 6. Debugging, monitoring and observability
+
+```mermaid
+flowchart LR
+    subgraph APP["This machine"]
+        UI["App<br/><i>app.py</i>"] -->|run name, thread id, tags| G["Graph<br/><i>agent.py</i>"]
+        TT["Test scenarios<br/><i>trace_tests.py</i>"] --> G
+        ST["Studio entry point<br/><i>studio.py, langgraph.json</i>"] --> G
+        G --> RS["Library search<br/>traced retriever<br/><i>rag.Library.search</i>"]
+    end
+    G -->|traces| LS[("LangSmith project")]
+    RS -->|traces| LS
+    UI -->|thumbs up or down| LS
+    LS -->|latency, errors, tokens, feedback| MV["Monitoring view<br/><i>observability.py</i>"]
+    LS --> WEB["LangSmith website<br/>traces, threads, dashboards"]
+    ST --> STU["LangGraph Studio<br/>step, inspect, replay"]
+```
+
 ## Design choices
 
 | Choice | Why |

@@ -20,6 +20,7 @@ from langchain.agents.middleware import ModelFallbackMiddleware
 from langchain_community.tools import ArxivQueryRun, WikipediaQueryRun
 from langchain_community.utilities import ArxivAPIWrapper, WikipediaAPIWrapper
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_groq import ChatGroq
 from langchain_tavily import TavilySearch
@@ -74,6 +75,21 @@ def turn_input(
     }
 
 
+def turn_defaults(state: State) -> dict[str, Any]:
+    """Fields that start empty on every turn."""
+    return {
+        "next_actor": "",
+        "task": "",
+        "trace": [],
+        "learned": [],
+        "memory_error": "",
+        "route_error": "",
+        "proposed": [],
+        "review_research": state.get("review_research", False),
+        "review_memory": state.get("review_memory", False),
+    }
+
+
 class Fact(BaseModel):
     subject: str = Field(description="Entity the fact is about. Use 'User' for the person chatting.")
     relation: str = Field(description="Short snake_case relation, e.g. lives_in, works_at, likes")
@@ -88,7 +104,7 @@ class Facts(BaseModel):
 
 
 SPECIALISTS = {
-    "coach": "runs study sessions and replies to the user itself. Choose it when the user wants to be\n  quizzed or tested, asks about study progress, or is answering a question the coach asked.",
+    "coach": "runs study sessions and replies to the user itself. Choose it ONLY when the user explicitly\n  asks to be quizzed or tested, asks about their study scores, or is answering a question the coach\n  just asked. Saying what they are learning or working on is a statement about them, not a request.",
     "librarian": "searches the user's own document library. Prefer it when a listed document covers\n  the question, and make its task a standalone\n  search query (resolve words like \"it\" from the conversation). Documents: {documents}",
     "researcher": "looks things up on the web, Wikipedia and ArXiv. Use for current events, versions, prices,\n  research papers, factual background or anything uncertain.",
     "planner": "reasons through multi-step work such as plans, comparisons, designs or debugging.",
@@ -259,7 +275,12 @@ def build_graph(
         return {"trace": [*state["trace"], {"actor": actor, "task": state["task"], "result": result}]}
 
     def recall(state: State) -> dict[str, Any]:
-        return {"facts": memory.facts(state["user_id"], question(state))}
+        user_id = state.get("user_id") or "studio"
+        return {
+            **turn_defaults(state),
+            "user_id": user_id,
+            "facts": memory.facts(user_id, question(state)),
+        }
 
     def supervisor(state: State) -> dict[str, Any]:
         # Each specialist acts at most once per turn, so the loop always ends.
@@ -326,7 +347,7 @@ def build_graph(
             notes = f"Planning failed: {error}"
         return report(state, "planner", notes)
 
-    def coach(state: State) -> dict[str, Any]:
+    def coach(state: State, config: RunnableConfig) -> dict[str, Any]:
         tools = study_tools(memory, library, state["user_id"])
         first, *others = [candidate.bind_tools(tools) for candidate in (llm, *spares)]
         agent = build_react_agent(first.with_fallbacks(others), tools)
@@ -339,11 +360,17 @@ def build_graph(
             answer, used, log = "I couldn't run the study session. Please try again.", None, str(error)
         trace = report(state, "coach", log)["trace"]
         reply = AIMessage(
-            answer, additional_kwargs={"actor": "coach", "model": used or model, "trace": trace}
+            answer,
+            additional_kwargs={
+                "actor": "coach",
+                "model": used or model,
+                "trace": trace,
+                "run_id": config["metadata"].get("turn_id"),
+            },
         )
         return {"messages": [reply], "trace": trace}
 
-    def writer(state: State) -> dict[str, Any]:
+    def writer(state: State, config: RunnableConfig) -> dict[str, Any]:
         prompt = WRITER_PROMPT.format(
             facts=format_facts(state["facts"]),
             notes=format_notes(state["trace"]),
@@ -359,6 +386,7 @@ def build_graph(
                         # The model that actually answered, which may be a fallback.
                         "model": reply.response_metadata.get("model_name", model),
                         "trace": state["trace"],
+                        "run_id": config["metadata"].get("turn_id"),
                     },
                 )
             ]
